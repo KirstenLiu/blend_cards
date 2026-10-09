@@ -5,7 +5,23 @@ from functools import lru_cache
 from pathlib import Path
 
 import openpyxl
+import pandas as pd
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.table import Table, TableStyleInfo
+
+import logging
+
+import tomllib
+import snowflake.connector
+
+
+logging.basicConfig(
+    level=logging.DEBUG, # Capture INFO, WARNING, ERROR, and CRITICAL
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S',
+    filename='blend_cards.log', # Omit this to log straight to the console
+    filemode='w'        # 'w' overwrites the file; 'a' appends (default)
+)
 
 FOLDER = Path(r"C:\Users\KirstenLiu\OneDrive - HV Randall Foods LLC\Documents\python\blend_cards\OneDriveSnap_2026-10-08\Blend Cards")
 
@@ -23,7 +39,7 @@ def latest_versions(folder: Path) -> dict[date, Path]:
             continue
         m = DATE_RE.match(f.stem)
         if not m:
-            print(f"Skipping (no yyyymmdd date in name): {f.name}")
+            logging.warning(f"Skipping (no yyyymmdd date in name): {f.name}")
             continue
         d = datetime.strptime(m.group("date"), "%Y%m%d").date()
         v = VERSION_RE.search(f.stem)
@@ -163,13 +179,13 @@ def read_raw_materials(rm_sku_ref: CellRef | None) -> dict[str, RawMaterial]:
             continue
         rm_id = str(rm_id).strip()
         if rm_id in raw_materials:
-            print(f"WARNING: duplicate raw material {rm_id} under {rm_sku_ref}")
+            logging.warning(f"WARNING: duplicate raw material {rm_id} under {rm_sku_ref}")
         raw_materials[rm_id] = RawMaterial(
             raw_material_id=rm_id,
             lbs=get_relative_value(rm_sku_ref, x=2, y=y),
             pct_of_total=get_relative_value(rm_sku_ref, x=3, y=y),
         )
-    print(f"WARNING: no 'Total' row found under {rm_sku_ref}")
+    logging.warning(f"WARNING: no 'Total' row found under {rm_sku_ref}")
     return raw_materials
 
 
@@ -188,15 +204,38 @@ def load_blend_cards(folder: Path) -> BlendCards:
                 formula_code=get_relative_value(code_ref, x=1, y=0),
                 ref=code_ref,
                 formula_lbs=get_relative_value(lbs_refs[code_ref], x=1, y=0) if lbs_refs[code_ref] else None,
-                raw_materials=read_raw_materials(rm_sku_refs[code_ref]),
+                raw_materials=fill_pct_of_total(read_raw_materials(rm_sku_refs[code_ref])),
             )
             for code_ref in code_refs
         ]
     return cards
 
 
+def fill_pct_of_total(raw_materials: dict[str, RawMaterial]) -> dict[str, RawMaterial]:
+    """Set each raw material's share of the block's total lbs, as 0-100. Left as 0 when the total is 0."""
+    total = sum(rm.lbs or 0 for rm in raw_materials.values())
+    for rm in raw_materials.values():
+        rm.pct_of_total = (rm.lbs or 0) / total * 100 if total else 0
+    return raw_materials
+
+
+# Excel header -> Snowflake column name. Single source of truth for column order in both outputs.
+COLUMNS = {
+    "Date": "DATE",
+    "Formula Code": "FORMULA_CODE",
+    "Formula Lbs": "FORMULA_LBS",
+    "Raw Material ID": "RAW_MATERIAL_ID",
+    "Raw Material Lbs": "RAW_MATERIAL_LBS",
+    "Raw material % of total": "RAW_MATERIAL_PCT_OF_TOTAL",
+    "Sheet": "SHEET",
+}
+# The Excel output keeps the six requested headers; Sheet is only needed to make the Snowflake key unique.
+EXCEL_HEADERS = [h for h in COLUMNS if h != "Sheet"]
+OUTPUT_PATH = Path(__file__).parent / "blend_cards_all.xlsx"
+
+
 def to_rows(cards: BlendCards) -> list[dict]:
-    """Flatten to one row per (date, formula block, raw material) -- ready for pd.DataFrame(rows)."""
+    """Flatten to one row per (date, formula block, raw material), keyed by the Excel headers in COLUMNS."""
     return [
         {
             "Date": block.day,
@@ -204,13 +243,172 @@ def to_rows(cards: BlendCards) -> list[dict]:
             "Formula Lbs": block.formula_lbs,
             "Raw Material ID": rm.raw_material_id,
             "Raw Material Lbs": rm.lbs,
-            "Raw Material % of Total": rm.pct_of_total,
-            "Source": str(block.ref),
+            "Raw material % of total": rm.pct_of_total,
+            "Sheet": block.ref.sheet,
         }
         for blocks in cards.values()
         for block in blocks
         for rm in block.raw_materials.values()
     ]
+
+
+def to_dataframe(cards: BlendCards) -> pd.DataFrame:
+    """All cards as one typed DataFrame with the Excel headers, in COLUMNS order."""
+    df = pd.DataFrame(to_rows(cards), columns=list(COLUMNS))
+    return df.astype({
+        "Date": "datetime64[ns]",
+        "Formula Code": "string",
+        "Formula Lbs": "float64",
+        "Raw Material ID": "string",
+        "Raw Material Lbs": "float64",
+        "Raw material % of total": "float64",
+        "Sheet": "string",
+    })
+
+
+def write_excel(df: pd.DataFrame, path: Path = OUTPUT_PATH, sheet_name: str = "Blend Cards") -> Path:
+    """Write df as a formatted Excel table. If `path` is locked (open in Excel), write a timestamped copy instead."""
+    try:
+        return _write_excel(df, path, sheet_name)
+    except PermissionError:
+        fallback = path.with_stem(f"{path.stem}_{datetime.now():%Y%m%d_%H%M%S}")
+        logging.warning("%s is locked (probably open in Excel); writing %s instead", path, fallback)
+        return _write_excel(df, fallback, sheet_name)
+
+
+def _write_excel(df: pd.DataFrame, path: Path, sheet_name: str) -> Path:
+    df = df[EXCEL_HEADERS]
+    with pd.ExcelWriter(path, engine="openpyxl") as writer:
+        df.to_excel(writer, sheet_name=sheet_name, index=False)
+        ws = writer.sheets[sheet_name]
+        ws.add_table(Table(
+            displayName="BlendCards",
+            ref=f"A1:{get_column_letter(len(df.columns))}{max(len(df) + 1, 2)}",
+            tableStyleInfo=TableStyleInfo(name="TableStyleMedium2", showRowStripes=True),
+        ))
+        ws.freeze_panes = "A2"
+        for col_idx, header in enumerate(df.columns, start=1):
+            letter = get_column_letter(col_idx)
+            ws.column_dimensions[letter].width = max(len(header), 12) + 2
+            number_format = {"Date": "yyyy-mm-dd", "Raw material % of total": "0.00"}.get(header, "#,##0.0")
+            if header in ("Formula Code", "Raw Material ID"):
+                continue
+            for (cell,) in ws.iter_rows(min_row=2, min_col=col_idx, max_col=col_idx):
+                cell.number_format = number_format
+    return path
+
+
+def to_snowflake_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Same data with Snowflake-safe UPPER_SNAKE column names and a plain DATE column."""
+    out = df.rename(columns=COLUMNS)
+    out["DATE"] = out["DATE"].dt.date
+    return out
+
+
+SNOWFLAKE_TABLE = "KIRSTEN_RANDALLFOODS_COM_BLEND_CARDS"
+# A row is identified by these columns; an incoming row whose key already exists in the table is skipped.
+SNOWFLAKE_KEY = ["DATE", "FORMULA_CODE", "RAW_MATERIAL_ID", "SHEET"]
+DATA_COLUMNS = list(COLUMNS.values())
+
+
+def connect_snowflake(config_path: Path = Path(__file__).parent / "config.toml",
+                      connection_name: str | None = None,
+                      schema: str | None = None) -> snowflake.connector.SnowflakeConnection:
+    """Open a connection using a [connections.<name>] section of config.toml (default_connection_name if not given),
+    then USE SCHEMA so unqualified table names resolve.
+
+    `schema` is "DATABASE.SCHEMA"; defaults to the connection's database + schema from config.toml.
+    Snowflake silently leaves the session without a schema when the configured one is missing or not
+    granted to the role, so USE SCHEMA is run explicitly to fail loudly with the real reason instead.
+    """
+    with open(config_path, "rb") as config_f:
+        config = tomllib.load(config_f)
+    name = connection_name or config.get("default_connection_name", "myconnection")
+    params = config["connections"][name]
+    schema = schema or f'{params["database"]}.{params["schema"]}'
+
+    conn = snowflake.connector.connect(**params)
+    try:
+        conn.cursor().execute(f"USE SCHEMA {schema}")
+    except snowflake.connector.errors.ProgrammingError:
+        conn.close()
+        logging.error("USE SCHEMA %s failed for role %s", schema, params.get("role"))
+        raise
+    logging.info("Connected to Snowflake as %s, using schema %s", params.get("role"), schema)
+    return conn
+
+
+def create_blend_cards_table(conn, table: str = SNOWFLAKE_TABLE) -> None:
+    """Create the table if it doesn't exist. ROW_ID gives each stored row a number to point at in warnings."""
+    conn.cursor().execute(f"""
+        CREATE TABLE IF NOT EXISTS {table} (
+            ROW_ID                    NUMBER AUTOINCREMENT START 1 INCREMENT 1 ORDER,
+            DATE                      DATE    NOT NULL,
+            FORMULA_CODE              VARCHAR NOT NULL,
+            FORMULA_LBS               FLOAT,
+            RAW_MATERIAL_ID           VARCHAR NOT NULL,
+            RAW_MATERIAL_LBS          FLOAT,
+            RAW_MATERIAL_PCT_OF_TOTAL FLOAT,
+            SHEET                     VARCHAR NOT NULL,
+            LOADED_AT                 TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP(),
+            CONSTRAINT PK_BLEND_CARDS PRIMARY KEY ({", ".join(SNOWFLAKE_KEY)})  -- not enforced by Snowflake; see upload_blend_cards
+        )
+    """)
+
+
+def _key(row: dict) -> tuple:
+    return tuple(row[col] for col in SNOWFLAKE_KEY)
+
+
+def _fetch_existing(conn, table: str, start: date, end: date) -> dict[tuple, dict]:
+    """Existing rows in [start, end], keyed by SNOWFLAKE_KEY."""
+    cur = conn.cursor(snowflake.connector.DictCursor)
+    cur.execute(
+        f"SELECT ROW_ID, {', '.join(DATA_COLUMNS)} FROM {table} WHERE DATE BETWEEN %s AND %s",
+        (start, end),
+    )
+    return {_key(row): row for row in cur.fetchall()}
+
+
+def upload_blend_cards(df: pd.DataFrame, conn, table: str = SNOWFLAKE_TABLE) -> int:
+    """Insert df's rows into `table` (creating it if needed), skipping keys that already exist.
+
+    Each skipped row is logged as a warning with the existing ROW_ID, the table path, the existing row and the new row.
+    Returns the number of rows inserted.
+    """
+    sf = to_snowflake_frame(df)
+    dupes_in_batch = sf[sf.duplicated(SNOWFLAKE_KEY, keep=False)]
+    if not dupes_in_batch.empty:
+        raise ValueError(f"Rows share a {SNOWFLAKE_KEY} key within this upload:\n{dupes_in_batch.to_string()}")
+    if sf.empty:
+        return 0
+
+    # NaN -> None so the connector sends SQL NULL.
+    new_rows = sf.astype(object).where(sf.notna(), None).to_dict("records")
+
+    create_blend_cards_table(conn, table)
+    existing = _fetch_existing(conn, table, min(r["DATE"] for r in new_rows), max(r["DATE"] for r in new_rows))
+
+    to_insert = []
+    for row in new_rows:
+        match = existing.get(_key(row))
+        if match is None:
+            to_insert.append(row)
+            continue
+        logging.warning(
+            "Skipped duplicate key %s: already in %s at ROW_ID=%s. existing=%s new=%s",
+            dict(zip(SNOWFLAKE_KEY, _key(row))), table, match["ROW_ID"],
+            {col: match[col] for col in DATA_COLUMNS}, row,
+        )
+
+    if to_insert:
+        conn.cursor().executemany(
+            f"INSERT INTO {table} ({', '.join(DATA_COLUMNS)}) "
+            f"VALUES ({', '.join(f'%({col})s' for col in DATA_COLUMNS)})",
+            to_insert,
+        )
+    logging.info("%s: inserted %s rows, skipped %s existing", table, len(to_insert), len(new_rows) - len(to_insert))
+    return len(to_insert)
 
 
 # aiming for Date, Formula Code, Formula Lbs, Raw Material ID, Raw Material Lbs, Raw material % of total
@@ -219,21 +417,21 @@ if __name__ == "__main__":
 
     for day, path in daily_files(FOLDER).items():
         if path is None:
-            print(day, "MISSING - no blend card file for this date\n")
+            logging.warning("%s MISSING - no blend card file for this date", day)
             continue
-        blocks = cards[day]
-        for block in blocks:
-            print(block.ref, "->", [day, block.formula_code, block.formula_lbs])
-            total = 0
-            for rm in block.raw_materials.values():
-                total = total + rm.lbs
-            for rm in block.raw_materials.values():
-                rm.pct_of_total = rm.lbs/total*100
-                print("    ", [rm.raw_material_id, rm.lbs, rm.pct_of_total])
-        print(f"{len(blocks)} formula code for {day}\n")
+        logging.debug(f"{day}: {len(cards[day])} formula code")
 
-    rows = to_rows(cards)
-    print(f"Total: {sum(len(blocks) for blocks in cards.values())} formula blocks, {len(rows)} raw material rows")
+    df = to_dataframe(cards)
+    logging.info(
+        "Total: %s formula blocks, %s raw material rows",
+        sum(len(blocks) for blocks in cards.values()), len(df),
+    )
+    logging.debug(f"Wrote {write_excel(df)}")
+
+    with connect_snowflake() as conn:
+        upload_blend_cards(df, conn)
+
+
 
 
 
