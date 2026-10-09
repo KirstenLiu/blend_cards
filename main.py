@@ -14,6 +14,14 @@ import logging
 import tomllib
 import snowflake.connector
 
+import io, os
+from urllib.parse import quote
+
+import msal, requests
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).parent / ".env")
+env = os.environ
 
 logging.basicConfig(
     level=logging.DEBUG, # Capture INFO, WARNING, ERROR, and CRITICAL
@@ -23,7 +31,82 @@ logging.basicConfig(
     filemode='w'        # 'w' overwrites the file; 'a' appends (default)
 )
 
-FOLDER = Path(r"C:\Users\KirstenLiu\OneDrive - HV Randall Foods LLC\Documents\python\blend_cards\OneDriveSnap_2026-10-08\Blend Cards")
+
+def sharepoint_login() -> msal.ConfidentialClientApplication:
+    """App-only (client credentials) login with the Azure app registration in .env."""
+    return msal.ConfidentialClientApplication(
+        client_id=env["AZURE_CLIENT_ID"],
+        client_credential=env["AZURE_CLIENT_SECRET"],
+        authority=f'{env["AZURE_AUTHORITY_HOST"].rstrip("/")}/{env["AZURE_TENANT_ID"]}',
+    )
+
+
+def get_token(app: msal.ConfidentialClientApplication, scope: str = env.get("MS_GRAPH_SCOPES", "")) -> str:
+    result = app.acquire_token_for_client(scopes=[scope])   # msal caches it until it expires
+    if "access_token" not in result:
+        raise RuntimeError(f'{result.get("error")}: {result.get("error_description")}')
+    return result["access_token"]
+
+
+GRAPH = env.get("MS_GRAPH_ENDPOINT", "https://graph.microsoft.com/v1.0").rstrip("/")
+
+
+@dataclass(frozen=True)
+class SharePointFolder:
+    """A folder in a SharePoint document library, read through Microsoft Graph."""
+    drive_id: str
+    folder: str                                                      # path inside the library, e.g. "Formulation/Blend Cards"
+    app: msal.ConfidentialClientApplication = field(compare=False, repr=False)
+
+    def get(self, url: str) -> requests.Response:
+        # Token fetched per request: msal returns the cached one and renews it when it expires.
+        r = requests.get(url, headers={"Authorization": f"Bearer {get_token(self.app)}"}, timeout=60)
+        r.raise_for_status()
+        return r
+
+    def list_xlsx(self) -> list[str]:
+        """Names of the .xlsx files in the folder (follows paging)."""
+        url = f'{GRAPH}/drives/{self.drive_id}/root:/{quote(self.folder)}:/children?$select=name,file'
+        names = []
+        while url:
+            page = self.get(url).json()
+            names += [f["name"] for f in page["value"] if "file" in f and f["name"].lower().endswith(".xlsx")]
+            url = page.get("@odata.nextLink")
+        return names
+
+    def download(self, name: str) -> io.BytesIO:
+        return io.BytesIO(self.get(f'{GRAPH}/drives/{self.drive_id}/root:/{quote(f"{self.folder}/{name}")}:/content').content)
+
+
+def connect_sharepoint(folder: str = env.get("SHAREPOINT_FOLDER_PATH", "")) -> SharePointFolder:
+    """Log in and resolve site -> document library -> folder from the SHAREPOINT_* settings in .env."""
+    app = sharepoint_login()
+    get_token(app)  # fail fast here if the login itself is wrong
+    lookup = SharePointFolder(drive_id="", folder=folder, app=app)
+
+    site = lookup.get(f'{GRAPH}/sites/{env["SHAREPOINT_DOMAIN_URL"]}:{env["SHAREPOINT_SITE_PATH"]}').json()
+    drives = lookup.get(f'{GRAPH}/sites/{site["id"]}/drives').json()["value"]
+    # The default library is "Documents" in Graph but "Shared Documents" in the browser URL.
+    drive = next((d for d in drives if d["name"] in ("Documents", env.get("SHAREPOINT_LIBRARY"))), None)
+    if drive is None:
+        raise RuntimeError(f'Library {env.get("SHAREPOINT_LIBRARY")!r} not found; site has {[d["name"] for d in drives]}')
+    logging.info("SharePoint: %s / %s / %s", site["displayName"], drive["name"], folder)
+    return SharePointFolder(drive_id=drive["id"], folder=folder, app=app)
+
+
+@dataclass(frozen=True)
+class SharePointFile:
+    """One blend card file in a SharePointFolder. Hashable, so it can key caches and CellRefs like a Path did."""
+    source: SharePointFolder
+    name: str
+
+    @property
+    def stem(self) -> str:
+        return Path(self.name).stem
+
+    def open(self) -> io.BytesIO:
+        return self.source.download(self.name)
+
 
 # "20260924 Blend Cards v3.xlsx" -> date=2026-09-24, version=3
 # "20261005 Blend Cards.xlsx"    -> date=2026-10-05, version=0 (no v# -> the only file for that date)
@@ -31,10 +114,11 @@ DATE_RE = re.compile(r"^(?P<date>\d{8})")
 VERSION_RE = re.compile(r"v\s*(?P<ver>\d+)\s*$", re.IGNORECASE)
 
 
-def latest_versions(folder: Path) -> dict[date, Path]:
+def latest_versions(folder: SharePointFolder) -> dict[date, SharePointFile]:
     """Newest-version blend card file for each date found in the folder."""
-    latest: dict[date, tuple[int, Path]] = {}
-    for f in folder.glob("*.xlsx"):
+    latest: dict[date, tuple[int, SharePointFile]] = {}
+    for name in folder.list_xlsx():
+        f = SharePointFile(folder, name)
         if f.name.startswith("~$"):  # skip Excel lock files
             continue
         m = DATE_RE.match(f.stem)
@@ -49,7 +133,7 @@ def latest_versions(folder: Path) -> dict[date, Path]:
     return {d: path for d, (_, path) in sorted(latest.items())}
 
 
-def daily_files(folder: Path) -> dict[date, Path | None]:
+def daily_files(folder: SharePointFolder) -> dict[date, SharePointFile | None]:
     """Every calendar day from the first to the last file date; None where no file exists."""
     latest = latest_versions(folder)
     if not latest:
@@ -66,8 +150,8 @@ SKIP_SHEETS = {"cards summary", "blend detail", "summary"}
 
 @dataclass(frozen=True)
 class CellRef:
-    """A cell in a specific workbook + tab. Carries the full path so lookups never depend on the cwd."""
-    path: Path
+    """A cell in a specific workbook + tab. Carries its file so lookups never depend on a current folder."""
+    path: SharePointFile
     sheet: str
     row: int
     col: int
@@ -81,13 +165,13 @@ class CellRef:
 
 
 @lru_cache(maxsize=4)
-def _load_workbook(path: Path) -> openpyxl.Workbook:
+def _load_workbook(path: SharePointFile) -> openpyxl.Workbook:
     # Full (non read-only) load so random cell access is fast; cached so the scan and the
-    # lookups that follow share one load per file.
-    return openpyxl.load_workbook(path, data_only=True)
+    # lookups that follow share one download + load per file.
+    return openpyxl.load_workbook(path.open(), data_only=True)
 
 
-def find_cells(path: Path, target_text: str) -> list[CellRef]:
+def find_cells(path: SharePointFile, target_text: str) -> list[CellRef]:
     """Cells whose whole content is `target_text` (any case, surrounding spaces ignored), excluding SKIP_SHEETS."""
     target = target_text.strip().lower()
     wb = _load_workbook(path)
@@ -189,7 +273,7 @@ def read_raw_materials(rm_sku_ref: CellRef | None) -> dict[str, RawMaterial]:
     return raw_materials
 
 
-def load_blend_cards(folder: Path) -> BlendCards:
+def load_blend_cards(folder: SharePointFolder) -> BlendCards:
     """Formula blocks per date, for every date that has a blend card file."""
     cards: BlendCards = {}
     for day, path in daily_files(folder).items():
@@ -413,9 +497,10 @@ def upload_blend_cards(df: pd.DataFrame, conn, table: str = SNOWFLAKE_TABLE) -> 
 
 # aiming for Date, Formula Code, Formula Lbs, Raw Material ID, Raw Material Lbs, Raw material % of total
 if __name__ == "__main__":
-    cards = load_blend_cards(FOLDER)
+    folder = connect_sharepoint()
+    cards = load_blend_cards(folder)
 
-    for day, path in daily_files(FOLDER).items():
+    for day, path in daily_files(folder).items():
         if path is None:
             logging.warning("%s MISSING - no blend card file for this date", day)
             continue
@@ -428,8 +513,8 @@ if __name__ == "__main__":
     )
     logging.debug(f"Wrote {write_excel(df)}")
 
-    with connect_snowflake() as conn:
-        upload_blend_cards(df, conn)
+    #with connect_snowflake() as conn:
+     #   upload_blend_cards(df, conn)
 
 
 
