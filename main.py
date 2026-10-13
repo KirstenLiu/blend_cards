@@ -389,7 +389,7 @@ def to_snowflake_frame(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-SNOWFLAKE_TABLE = "KIRSTEN_RANDALLFOODS_COM_BLEND_CARDS"
+SNOWFLAKE_TABLE = "KIRSTEN_RANDALLFOODS_COM_BLEND_CARDS_ALL"
 # A row is identified by these columns; an incoming row whose key already exists in the table is skipped.
 SNOWFLAKE_KEY = ["DATE", "FORMULA_CODE", "RAW_MATERIAL_ID", "SHEET"]
 DATA_COLUMNS = list(COLUMNS.values())
@@ -513,8 +513,9 @@ if __name__ == "__main__":
     )
     logging.debug(f"Wrote {write_excel(df)}")
 
-    #with connect_snowflake() as conn:
-     #   upload_blend_cards(df, conn)
+    with connect_snowflake() as conn:
+        upload_blend_cards(df, conn)
+        logging.info(f"Wrote into {conn.database}.{conn.schema}.{SNOWFLAKE_TABLE}")
 
 
 
