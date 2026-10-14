@@ -1,0 +1,26 @@
+services:
+  blend-cards:
+    build: .
+    image: blend-cards:latest
+    restart: unless-stopped            # comes back after reboot / Docker Desktop restart
+    env_file: .env                     # Azure / SharePoint settings
+    environment:
+      TZ: America/Los_Angeles
+      DATA_DIR: /app/data
+      SNOWFLAKE_CONFIG: /run/secrets/snowflake_config
+    volumes:
+      - ./data:/app/data               # blend_cards_all.xlsx + blend_cards.log land here on the host
+    secrets:
+      - snowflake_config
+      - snowflake_key
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+secrets:
+  snowflake_config:
+    file: ./secrets/config.toml
+  snowflake_key:
+    file: ./secrets/snowflake_key.p8

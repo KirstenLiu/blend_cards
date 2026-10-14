@@ -1,0 +1,13 @@
+# Template for secrets/config.toml (used by the container).
+# Key-pair auth for a Snowflake SERVICE user -- externalbrowser can't work headless.
+default_connection_name = "myconnection"
+
+[connections.myconnection]
+account = "<account>"
+user = "BLEND_CARDS_SVC"
+authenticator = "SNOWFLAKE_JWT"
+private_key_file = "/run/secrets/snowflake_key"
+role = "<role>"
+database = "<database>"
+warehouse = "<warehouse>"
+schema = "<schema>"

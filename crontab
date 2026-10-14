@@ -1,0 +1,3 @@
+# Runs in the container's TZ (America/Los_Angeles, set in Dockerfile/compose), so DST is handled.
+# min hour dom mon dow  command
+0 11 * * * python /app/main.py

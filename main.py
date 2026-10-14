@@ -23,12 +23,21 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).parent / ".env")
 env = os.environ
 
+# Where the Excel output and log file go; the container points this at a mounted volume.
+DATA_DIR = Path(env.get("DATA_DIR", Path(__file__).parent))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+SNOWFLAKE_CONFIG = Path(env.get("SNOWFLAKE_CONFIG", Path(__file__).parent / "config.toml"))
+
+console = logging.StreamHandler()  # INFO and up to stdout, so `docker logs` shows each run
+console.setLevel(logging.INFO)
 logging.basicConfig(
     level=logging.DEBUG, # Capture INFO, WARNING, ERROR, and CRITICAL
     format='%(asctime)s - %(levelname)s - %(message)s',
     datefmt='%Y-%m-%d %H:%M:%S',
-    filename='blend_cards.log', # Omit this to log straight to the console
-    filemode='w'        # 'w' overwrites the file; 'a' appends (default)
+    handlers=[
+        logging.FileHandler(DATA_DIR / "blend_cards.log", mode="w"),  # full DEBUG log, overwritten each run
+        console,
+    ],
 )
 
 
@@ -315,7 +324,7 @@ COLUMNS = {
 }
 # The Excel output keeps the six requested headers; Sheet is only needed to make the Snowflake key unique.
 EXCEL_HEADERS = [h for h in COLUMNS if h != "Sheet"]
-OUTPUT_PATH = Path(__file__).parent / "blend_cards_all.xlsx"
+OUTPUT_PATH = DATA_DIR / "blend_cards_all.xlsx"
 
 
 def to_rows(cards: BlendCards) -> list[dict]:
@@ -395,7 +404,7 @@ SNOWFLAKE_KEY = ["DATE", "FORMULA_CODE", "RAW_MATERIAL_ID", "SHEET"]
 DATA_COLUMNS = list(COLUMNS.values())
 
 
-def connect_snowflake(config_path: Path = Path(__file__).parent / "config.toml",
+def connect_snowflake(config_path: Path = SNOWFLAKE_CONFIG,
                       connection_name: str | None = None,
                       schema: str | None = None) -> snowflake.connector.SnowflakeConnection:
     """Open a connection using a [connections.<name>] section of config.toml (default_connection_name if not given),

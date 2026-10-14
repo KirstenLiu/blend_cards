@@ -1,0 +1,56 @@
+d "c:/Users/KirstenLiu/OneDrive - HV Randall Foods LLC/Documents/python/blend_cards" && docker build -t blend-cards:latest . 2>&1 | tail -15
+
+OUT
+#13 DONE 0.3s
+
+#14 exporting to image
+#14 exporting layers
+#14 exporting layers 8.0s done
+#14 exporting manifest sha256:fc620a1849c32fbba3e72e74188aec386efcd44e73dbbd2f3729da87cdd5db50 0.0s done
+#14 exporting config sha256:272663d9f8e6008c078edfd067caf34cafa1611d274d4d11572900d4ee228deb done
+#14 exporting attestation manifest sha256:92e5f0692794fdfc58937c685627a5e5f556466a15182d2ca85d651f3f97bb5c 0.0s done
+#14 exporting manifest list sha256:6476c851bb6afdb5caf85531406919d9f67ee2e9038b7bebe7fae12fcb63fbb5 0.0s done
+#14 naming to docker.io/library/blend-cards:latest done
+#14 unpacking to docker.io/library/blend-cards:latest
+#14 unpacking to docker.io/library/blend-cards:latest 5.1s done
+#14 DONE 13.2s
+
+View build details: docker-desktop://dashboard/build/desktop-linux/desktop-linux/73701we7jtxp1m1kjkx01pq15
+Bash Smoke-test timezone, crontab, and imports in container
+IN
+docker run --rm blend-cards:latest sh -c 'date; supercronic -test /app/crontab && echo CRONTAB_OK; python -c "import main; print(\"IMPORT_OK\", main.OUTPUT_PATH, main.SNOWFLAKE_CONFIG)"; whoami'
+
+OUT
+Wed Oct 14 10:38:27 PDT 2026
+time="2026-10-14T10:38:27-07:00" level=warning msg="process reaping disabled, not pid 1"
+time="2026-10-14T10:38:27-07:00" level=info msg="read crontab: /app/crontab"
+time="2026-10-14T10:38:27-07:00" level=info msg="crontab is valid"
+CRONTAB_OK
+IMPORT_OK /app/data/blend_cards_all.xlsx /app/config.toml
+app
+10:38 AM
+I created the Docker setup, updated main.py, built the image, and checked it with a test container. It hasn't done a real run yet: that needs the Snowflake service user, which only you and your admin can set up (steps below). Nothing is committed.
+
+Checks in the test container:
+
+The clock shows Pacific time: Wed Oct 14 10:38 PDT 2026, so daylight saving is applied.
+supercronic reports the crontab as valid.
+main.py imports, and the Excel output path points to /app/data/.
+It runs as a regular (non-root) user, app.
+What changed:
+
+main.py: two new settings, DATA_DIR and SNOWFLAKE_CONFIG, read from environment variables. If they aren't set, it uses the script's folder and config.toml as before, so running it from VS Code works the same.
+Logging in main.py: the full DEBUG log still goes to blend_cards.log. INFO and above now also print to the console, which is what docker logs shows. This also changes local runs: you'll see INFO lines in your terminal.
+Dockerfile: Python 3.13-slim with supercronic v0.2.49 (the current release). The download's checksum is verified, and the image builds on both regular PCs and ARM machines like Apple Silicon Macs.
+crontab: runs main.py at 11:00 every day.
+compose.yaml: restarts after reboots, reads the Azure settings from .env, mounts the Snowflake config and key as secrets, puts the output in ./data, and caps log size.
+config.docker.example.toml: template for the Snowflake config the container uses.
+.gitignore and .dockerignore: .env, config.toml, secrets/ and output files are now kept out of git and out of the image. Before this, git would have offered .env (with the Azure secret) for commit.
+What you still need to do:
+
+Create the Snowflake key and service user (Step 1 from before). Put the private key at secrets/snowflake_key.p8 and give the public key to your admin for CREATE USER ... TYPE = SERVICE.
+Create secrets/config.toml: copy config.docker.example.toml and fill in the real values.
+Test one run: docker compose run --rm blend-cards python main.py. Then check data\ and the Snowflake table.
+Start the schedule: docker compose up -d.
+Docker Desktop: turn on "Start Docker Desktop when you sign in," and stop the PC from sleeping before 11am.
+Recommended: move the project out of OneDrive before steps 1–2, so the key and config don't sync to the cloud. Your local .env and config.toml stay on the machine either way
