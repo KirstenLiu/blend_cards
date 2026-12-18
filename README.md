@@ -1,0 +1,1 @@
+This automation backup the daily calculated recipe for meat blending precentages by building an datapipeline to crawl the required data from specific excel files followed specific naming convention from required microsoft sharepoint folder into designed snowflake table.
